@@ -9,6 +9,7 @@ import { HumanMessage, AIMessage, ToolMessage } from "@langchain/core/messages";
 import { tools } from "./Tools.js";
 import type { StructuredTool } from "@langchain/core/tools";
 import sql from "mssql";
+import { stemmer } from 'stemmer';
 
 /* =========================
    1 - TOOL REGISTRY
@@ -135,17 +136,49 @@ function mustQueryNow(
     hasDescribedTable && !hasQueriedDatabase && requiresDatabaseQuery(question)
   );
 }
+function preprocessText(text: string): string {
+  // 🔥 NEW: Normalize contractions, remove punctuation, fix common typos
+  return text
+    .toLowerCase()
+    .replace(/'ve/g, ' have')  // "we've" -> "we have"
+    .replace(/'re/g, ' are')   // "you're" -> "you are"
+    .replace(/'t/g, ' not')    // "don't" -> "do not"
+    .replace(/meny/g, 'many')  // Common typo fix (e.g., "meny" -> "many")
+    .replace(/uniq/g, 'unique')
+    .replace(/got/g, 'have') // Typo fix
+    .replace(/[^a-z0-9\s]/g, '')  // Remove punctuation
+    .trim();
+}
+const SYNONYM_MAP: Record<string, string[]> = {
+  people: ["staff", "user", "employee", "person"],
+  member: ["staff", "user", "group"],  // 🔥 CHANGED: "members" → "member" (stemmed)
+  unique: ["distinct", "different", "one-of-a-kind"],
+  distinct: ["unique", "separate"],
+  count: ["number", "total", "amount"],
+  // Add more as needed
+};
 
 function extractIntentTokens(question: string): string[] {
-  return question
+  const words = question
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, "")
     .split(/\s+/)
     .filter((w) => w.length > 2 && !STOP_WORDS.has(w))
     .map(stemWord);
+  
+  let expanded: string[] = [];  // 🔥 FIX: Declare expanded array
+  
+  words.forEach((w) => {
+    expanded.push(w);
+    if (SYNONYM_MAP[w]) {
+      expanded.push(...SYNONYM_MAP[w]);
+    }
+  });
+
+  return [...new Set(expanded)]; // Remove duplicates
 }
 function stemWord(word: string): string {
-  return word.replace(/s$/, '');  // Simple: remove trailing 's' (e.g., types -> type)
+  return stemmer(word);  // 🔥 IMPROVED: Use a robust stemmer (handles 'es', 'ies', irregulars, etc.)
 }
 /* =========================
    5 - MEMORY
@@ -174,6 +207,16 @@ function answeredWithoutQuery(
 let knownTables: string[] | null = null;
 let verifiedTable: string | null = null;
 let verifiedSchema: any = null;
+function resetAgentState() {
+  
+  knownTables = null;
+  verifiedTable = null;
+  verifiedSchema = null;
+  console.log("🧠RESET AGENT VERIFIED TABLE:");
+    console.log(verifiedTable);
+  // Reset flags
+  // (We'll set these in ask() below)
+}
 function validateSQLColumns(
   sql: string,
   schema: { COLUMN_NAME: string }[],
@@ -230,12 +273,13 @@ function parseQueryResult(result: any[]): string {
 function detectQuestionType(question: string) {
   const q = question.toLowerCase();
 
-  if (q.includes("how many") || q.includes("count")) {
-    if (q.includes("unique") || q.includes("distinct")) return "COUNT_UNIQUE";
+  if (q.includes("how many") || q.includes("count") || q.includes("number") || q.includes("total")) {
+    if (q.includes("unique") || q.includes("distinct") || q.includes("different")) return "COUNT_UNIQUE";
     return "COUNT";
   }
-  if (q.includes("list") || q.includes("show")) return "LIST";
-  if (q.includes("type") || q.includes("available")) return "LOOKUP";
+  if (q.includes("list") || q.includes("show") || q.includes("what are")) return "LIST";
+  if (q.includes("type") || q.includes("available") || q.includes("kinds")) return "LOOKUP";
+
 
   return "UNKNOWN";
 }
@@ -292,6 +336,7 @@ function inferDistinctColumn(schema: { COLUMN_NAME: string; DATA_TYPE: string }[
 /* 🔑 SEMANTIC TABLE RANKER */
 function rankTables(question: string, tables: string[]) {
   const intentTokens = extractIntentTokens(question);
+  console.log("📐 INTENT TOKENS:", intentTokens);
   const questionStemmed = question.toLowerCase().replace(/\s+/g, '').replace(/[^a-z]/g, '');
   const questionStemmedTokens = questionStemmed.split('').map(stemWord).join('');  // Stem concatenated version
 
@@ -438,8 +483,17 @@ console.log("✅ Intelligent Database Agent Ready\n");
 const ask = () => {
   rl.question("You: ", async (input) => {
     if (input.toLowerCase() === "exit") return rl.close();
-
+// 🔥 NEW: LLM Rephrasing for Better Understanding
+    const rephrasePrompt = ChatPromptTemplate.fromMessages([
+      ["system", "Rephrase the user's query into clear, simple English for a database assistant. Focus on intent (e.g., count, list). If unclear, keep it as-is but simplify. Output only the rephrased query."],
+      ["human", "{input}"],
+    ]);
+    const rephraseChain = rephrasePrompt.pipe(finalAnswerModel);
+    const rephrasedInput = await rephraseChain.invoke({ input });
+    const rephrasedQuestion = typeof rephrasedInput.content === 'string' ? rephrasedInput.content : rephrasedInput.content.toString();
     const history = getHistory(sessionId);
+    console.log("🧠REPHRASED QUESTION:");
+    console.log(rephrasedQuestion);
     const past = await history.getMessages();
     // Limit history to last 4 messages (2 exchanges) to avoid overload
 // const maxHistoryLength = 4;  // Adjust as needed (e.g., 2 for 1 exchange)
@@ -447,7 +501,7 @@ const ask = () => {
 // if (past_chat.length > maxHistoryLength) {
 //   past_chat = past.slice(-maxHistoryLength);  // Keep only the most recent
 // }
-
+resetAgentState();
     let hasListedTables = false;
     let hasDescribedTable = false;
     let hasQueriedDatabase = false;
@@ -455,7 +509,7 @@ const ask = () => {
     let shouldContinue = false;
 
     let assistantMessage = (await chain.invoke({
-      input,
+      input:rephrasedQuestion,
       history: past,
     })) as AIMessage;
 
@@ -469,7 +523,7 @@ const ask = () => {
       if (!toolCalls.length && !hasListedTables) {
         assistantMessage = (await model.invoke([
           ...past,
-          new HumanMessage(input),
+          new HumanMessage(rephrasedQuestion),
           new HumanMessage("List tables to understand the schema."),
         ])) as AIMessage;
         continue;
@@ -477,7 +531,7 @@ const ask = () => {
 
       const messagesForModel = [
         ...past,
-        new HumanMessage(input),
+        new HumanMessage(rephrasedQuestion),
         assistantMessage,
       ];
 
@@ -487,7 +541,10 @@ const ask = () => {
         if (!tool) throw new Error(`Unknown tool ${call.name}`);
 
         /* ===== LIST TABLES ===== */
+        
         if (call.name === "list_tables") {
+          console.log("📋 LIST TABLES CONDITION: ");
+        console.log(call.name);
           let bestTable: string | null = null;
           let bestSchema: any[] | null = null;
           let bestScore = -Infinity;
@@ -500,17 +557,20 @@ const ask = () => {
           if (!knownTables || knownTables.length === 0) {
             throw new Error("No tables discovered from list_tables");
           }
-          console.log("🧠 RANKING TABLES FOR QUESTION:");
+          console.log("🧠 RANKING TABLES FOR USER QUESTION:");
           console.log(input);
+          console.log("🧠 RANKING TABLES FOR REPHRASED QUESTION:");
+    console.log(rephrasedQuestion);
 
-          candidateTables = await rankTables(input, knownTables);
+          candidateTables = await rankTables(rephrasedQuestion, knownTables);
           console.log("🎯 CANDIDATE TABLES (TOP 3):");
           console.log(candidateTables);
+          //const questionType = detectQuestionType(input);
           if (!candidateTables.length) {
-            console.log("AI: I couldn't find a relevant table.");
-            ask();
-            return;
-          }
+  console.log("AI: I'm sorry, I didn't understand your question. Could you rephrase it? For example, try 'How many staff members do we have?'");
+  ask();  // Restart without answering
+  return;
+}
           messagesForModel.push(
             new ToolMessage({
               content: JSON.stringify(knownTables),
@@ -531,7 +591,7 @@ const ask = () => {
             console.log(schema);
 
             const intentTokens = extractIntentTokens(input);
-
+console.log("📐 INTENT TOKENS:", intentTokens);
             const score = scoreSchemaForQuestion(
               table,
               schema,
@@ -558,6 +618,7 @@ scoredCandidates.push({ table, schema, score });
   const ties = scoredCandidates.filter(c => c.score === maxScore);
   if (ties.length > 1) {
     const intentTokens = extractIntentTokens(input);  // Already stemmed
+    
     const stemmedPhrase = intentTokens.join('');  // e.g., "filetype"
     ties.sort((a, b) => {
       const aExact = a.table.toLowerCase().includes(stemmedPhrase) ? 1 : 0;
@@ -667,7 +728,11 @@ User Question:
         shouldContinue = true;
 
         /* ===== QUERY DATABASE ===== */
+        console.log("📋 QUERY TABLE CONDITION: ");
+        console.log(call.name);
         if (call.name === "query_database") {
+          console.log("📋 VERIFIED TABLE: ");
+        console.log(verifiedTable);
           if (!verifiedTable || !verifiedSchema) {
             console.log("❌ Cannot query, table or schema not verified yet");
             break;
@@ -718,6 +783,9 @@ if (parsedResult.startsWith("count:")) {
   assistantMessage.content = "I have the data, but I'm unable to summarize it right now.";
 }
           hasQueriedDatabase = true;
+          shouldContinue = false;
+          break; // Exit the outer loop immediately after setting the final answer
+        
         }
       }
       // Uncommented and refined: Force query after verification if needed
